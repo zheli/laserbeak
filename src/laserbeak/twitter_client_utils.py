@@ -139,12 +139,13 @@ def extract_media(result: dict | None) -> list[TweetMedia] | None:
     for item in raw_media:
         if not isinstance(item, dict):
             continue
-        if not item.get("type") or not item.get("media_url_https"):
+        media_type = item.get("type")
+        media_url = item.get("media_url_https")
+        if media_type != "photo" and media_type != "video" and media_type != "animated_gif":
             continue
-        media_item: TweetMedia = {
-            "type": item.get("type"),
-            "url": item.get("media_url_https"),
-        }
+        if not isinstance(media_url, str) or not media_url:
+            continue
+        media_item: TweetMedia = {"type": media_type, "url": media_url}
         sizes = item.get("sizes") or {}
         if isinstance(sizes.get("large"), dict):
             media_item["width"] = sizes["large"].get("w")
@@ -165,8 +166,9 @@ def extract_media(result: dict | None) -> list[TweetMedia] | None:
             with_bitrate = [v for v in mp4_variants if isinstance(v.get("bitrate"), int)]
             with_bitrate.sort(key=lambda v: v.get("bitrate", 0), reverse=True)
             selected = with_bitrate[0] if with_bitrate else (mp4_variants[0] if mp4_variants else None)
-            if selected and selected.get("url"):
-                media_item["videoUrl"] = selected.get("url")
+            video_url = selected.get("url") if selected else None
+            if isinstance(video_url, str) and video_url:
+                media_item["videoUrl"] = video_url
             duration_ms = (item.get("video_info") or {}).get("duration_millis")
             if isinstance(duration_ms, int):
                 media_item["durationMs"] = duration_ms
@@ -191,7 +193,8 @@ def map_tweet_result(result: dict | None, *, quote_depth: int, include_raw: bool
     username = user_legacy.get("screen_name") or user_core.get("screen_name")
     name = user_legacy.get("name") or user_core.get("name") or username
     user_id = user_result.get("rest_id")
-    if not result.get("rest_id") or not username:
+    tweet_id = result.get("rest_id")
+    if not isinstance(tweet_id, str) or not tweet_id or not username:
         return None
 
     text = extract_tweet_text(result)
@@ -207,7 +210,7 @@ def map_tweet_result(result: dict | None, *, quote_depth: int, include_raw: bool
     media = extract_media(result)
 
     tweet_data: TweetData = {
-        "id": result.get("rest_id"),
+        "id": tweet_id,
         "text": text,
         "createdAt": (result.get("legacy") or {}).get("created_at"),
         "replyCount": (result.get("legacy") or {}).get("reply_count"),
@@ -258,7 +261,9 @@ def collect_tweet_results_from_entry(entry: dict) -> list[dict]:
     return results
 
 
-def parse_tweets_from_instructions(instructions: list[dict] | None, *, quote_depth: int, include_raw: bool = False) -> list[TweetData]:
+def parse_tweets_from_instructions(
+    instructions: list[dict] | None, *, quote_depth: int, include_raw: bool = False
+) -> list[TweetData]:
     tweets: list[TweetData] = []
     seen: set[str] = set()
 
@@ -279,9 +284,9 @@ def extract_cursor_from_instructions(instructions: list[dict] | None, cursor_typ
     for instruction in instructions or []:
         for entry in instruction.get("entries", []) or []:
             content = entry.get("content") or {}
-            if content.get("cursorType") == cursor_type and isinstance(content.get("value"), str):
-                if content["value"]:
-                    return content["value"]
+            value = content.get("value")
+            if content.get("cursorType") == cursor_type and isinstance(value, str) and value:
+                return value
     return None
 
 
@@ -308,12 +313,13 @@ def parse_users_from_instructions(instructions: list[dict] | None) -> list[Twitt
             username = legacy.get("screen_name") or core.get("screen_name")
             name = legacy.get("name") or core.get("name")
 
-            if not user_result.get("rest_id") or not username:
+            user_id = user_result.get("rest_id")
+            if not isinstance(user_id, str) or not user_id or not username:
                 continue
 
             users.append(
                 {
-                    "id": user_result.get("rest_id"),
+                    "id": user_id,
                     "username": username,
                     "name": name or username,
                     "description": legacy.get("description"),
@@ -329,8 +335,13 @@ def parse_users_from_instructions(instructions: list[dict] | None) -> list[Twitt
 
 
 def _extract_list_result(raw_list_result: dict) -> dict | None:
-    if raw_list_result.get("__typename") == "ListWithVisibilityResults" and raw_list_result.get("list"):
-        raw_list_result = raw_list_result.get("list")
+    nested_list = raw_list_result.get("list")
+    if (
+        raw_list_result.get("__typename") == "ListWithVisibilityResults"
+        and isinstance(nested_list, dict)
+        and nested_list
+    ):
+        raw_list_result = nested_list
     if raw_list_result.get("__typename") != "List":
         return None
     legacy = raw_list_result.get("legacy") or {}

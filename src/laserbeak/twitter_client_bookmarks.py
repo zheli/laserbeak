@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from httpx import Response
+
 from .twitter_client_base import TwitterClientBase
 from .twitter_client_constants import TWITTER_API_BASE, TWITTER_GRAPHQL_POST_URL
 
@@ -16,7 +18,7 @@ class TwitterClientBookmarksMixin(TwitterClientBase):
         def build_headers():
             return {**self._get_headers(), "referer": f"https://x.com/i/status/{tweet_id}"}
 
-        def parse_response(response):
+        def parse_response(response: Response) -> dict:
             if response.status_code >= 400:
                 return {"success": False, "error": f"HTTP {response.status_code}: {response.text[:200]}"}
             data = response.json()
@@ -33,7 +35,9 @@ class TwitterClientBookmarksMixin(TwitterClientBase):
                 response = self._request("POST", url_with_operation, headers=build_headers(), json_data=build_body())
 
                 if response.status_code == 404:
-                    retry = self._request("POST", TWITTER_GRAPHQL_POST_URL, headers=build_headers(), json_data=build_body())
+                    retry = self._request(
+                        "POST", TWITTER_GRAPHQL_POST_URL, headers=build_headers(), json_data=build_body()
+                    )
                     return parse_response(retry)
 
             return parse_response(response)

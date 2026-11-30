@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 import httpx
 
@@ -33,7 +34,13 @@ _PAGE_OPERATION_PATTERNS = (
     re.compile(r'\bid:\s*"(?P<id>[A-Za-z0-9_-]+)"\s*,\s*name:\s*"(?P<name>[A-Za-z0-9_]+)"\s*,\s*variables:'),
 )
 
-_OPERATION_PATTERNS = [
+class _OperationPattern(TypedDict):
+    regex: re.Pattern[str]
+    operation_group: int
+    query_id_group: int
+
+
+_OPERATION_PATTERNS: list[_OperationPattern] = [
     {
         "regex": re.compile(
             r"e\.exports=\{queryId\s*:\s*[\"']([^\"']+)[\"']\s*,\s*operationName\s*:\s*[\"']([^\"']+)[\"']",

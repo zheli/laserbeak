@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
@@ -34,7 +35,7 @@ _LABELS = {
 }
 
 
-def resolve_output_config_from_argv(argv: list[str], env: dict[str, str], is_tty: bool) -> OutputConfig:
+def resolve_output_config_from_argv(argv: list[str], env: Mapping[str, str], is_tty: bool) -> OutputConfig:
     has_no_color_env = "NO_COLOR" in env or env.get("TERM") == "dumb"
     default_color = is_tty and not has_no_color_env
 
@@ -45,13 +46,15 @@ def resolve_output_config_from_argv(argv: list[str], env: dict[str, str], is_tty
     return OutputConfig(plain=plain, emoji=emoji, color=color)
 
 
-def resolve_output_config_from_options(opts: dict[str, bool | None], env: dict[str, str], is_tty: bool) -> OutputConfig:
+def resolve_output_config_from_options(
+    opts: dict[str, bool | None], env: Mapping[str, str], is_tty: bool
+) -> OutputConfig:
     has_no_color_env = "NO_COLOR" in env or env.get("TERM") == "dumb"
     default_color = is_tty and not has_no_color_env
 
     plain = bool(opts.get("plain"))
-    emoji = not plain and (opts.get("emoji") if opts.get("emoji") is not None else True)
-    color = not plain and (opts.get("color") if opts.get("color") is not None else True) and default_color
+    emoji = not plain and opts.get("emoji") is not False
+    color = not plain and opts.get("color") is not False and default_color
 
     return OutputConfig(plain=plain, emoji=emoji, color=color)
 

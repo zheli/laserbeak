@@ -16,10 +16,12 @@ from .types import CurrentUserResult, TwitterClientOptions
 class TwitterClientBase:
     def __init__(self, options: TwitterClientOptions):
         cookies = options.get("cookies")
-        if not cookies or not cookies.get("authToken") or not cookies.get("ct0"):
+        auth_token = cookies.get("authToken") if cookies else None
+        ct0 = cookies.get("ct0") if cookies else None
+        if not cookies or not auth_token or not ct0:
             raise ValueError("Both authToken and ct0 cookies are required")
-        self.auth_token = cookies["authToken"]
-        self.ct0 = cookies["ct0"]
+        self.auth_token = auth_token
+        self.ct0 = ct0
         self.cookie_header = cookies.get("cookieHeader") or f"auth_token={self.auth_token}; ct0={self.ct0}"
         self.user_agent = options.get(
             "userAgent",

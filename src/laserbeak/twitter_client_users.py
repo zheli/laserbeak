@@ -13,6 +13,7 @@ from .twitter_client_constants import (
 )
 from .twitter_client_features import build_following_features
 from .twitter_client_utils import parse_users_from_instructions
+from .types import CurrentUserResult
 
 
 class TwitterClientUsersMixin(TwitterClientBase):
@@ -122,7 +123,7 @@ class TwitterClientUsersMixin(TwitterClientBase):
 
         return {"success": False, "error": last_error or "Unknown error fetching following"}
 
-    def get_current_user(self) -> dict:
+    def get_current_user(self) -> CurrentUserResult:
         candidate_urls = [
             "https://x.com/i/api/account/settings.json",
             "https://api.twitter.com/1.1/account/settings.json",
@@ -139,7 +140,9 @@ class TwitterClientUsersMixin(TwitterClientBase):
                     continue
 
                 text = response.text
-                data = response.json() if response.headers.get("content-type", "").startswith("application/json") else {}
+                data = (
+                    response.json() if response.headers.get("content-type", "").startswith("application/json") else {}
+                )
                 screen_name = data.get("screen_name")
                 name = data.get("name")
                 user_id = data.get("user_id") or data.get("id") or data.get("id_str")
@@ -198,7 +201,11 @@ class TwitterClientUsersMixin(TwitterClientBase):
                     last_error = f"HTTP {response.status_code}"
                     continue
                 if response.status_code >= 400:
-                    return {"success": False, "error": f"HTTP {response.status_code}: {response.text[:200]}", "had404": had_404}
+                    return {
+                        "success": False,
+                        "error": f"HTTP {response.status_code}: {response.text[:200]}",
+                        "had404": had_404,
+                    }
                 data = response.json()
                 if data.get("errors"):
                     return {
