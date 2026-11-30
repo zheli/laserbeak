@@ -23,10 +23,12 @@ from .output import (
     status_prefix,
 )
 from .runtime_features import get_feature_overrides_snapshot, refresh_feature_overrides_cache
-from .runtime_query_ids import runtime_query_ids
+from .runtime_query_ids import QueryIdDiscoveryError, runtime_query_ids
 from .styles import style_text
 from .twitter_client import TwitterClient
+from .twitter_client_constants import TARGET_QUERY_ID_OPERATIONS
 from .types import TweetData
+from .x_web import read_public_post
 
 app = typer.Typer(add_completion=False)
 
@@ -420,29 +422,41 @@ def read_command(
     tweet_id = extract_tweet_id(tweet_id_or_url)
 
     res = context.resolve_credentials_from_options(opts)
-    for warning in res["warnings"]:
-        typer.echo(f"{context.p('warn')}{warning}", err=True)
     cookies = res["cookies"]
-    if not cookies.get("authToken") or not cookies.get("ct0"):
-        typer.echo(f"{context.p('err')}Missing required credentials", err=True)
+    tweet: TweetData | None = None
+    error = "Missing required credentials and no public preview available"
+    if cookies.get("authToken") and cookies.get("ct0"):
+        client = TwitterClient({"cookies": cookies, "timeoutMs": timeout_ms, "quoteDepth": quote_depth})
+        result = client.get_tweet(tweet_id, include_raw=json_full)
+        if result.get("success"):
+            tweet = result.get("tweet")
+        error = result.get("error") or "Tweet unavailable"
+
+    public_preview = tweet is None
+    if public_preview:
+        tweet = read_public_post(tweet_id, timeout_ms=timeout_ms, include_raw=json_full)
+    if tweet is None:
+        for warning in res["warnings"]:
+            typer.echo(f"{context.p('warn')}{warning}", err=True)
+        typer.echo(f"{context.p('err')}Failed to read tweet: {error}", err=True)
         raise typer.Exit(code=1)
 
-    client = TwitterClient({"cookies": cookies, "timeoutMs": timeout_ms, "quoteDepth": quote_depth})
-    include_raw = json_full
-    result = client.get_tweet(tweet_id, include_raw=include_raw)
-    if result.get("success") and result.get("tweet"):
-        if json_output or json_full:
-            typer.echo(json.dumps(result.get("tweet"), indent=2))
-        else:
-            tweet = result["tweet"]
-            typer.echo(f"@{tweet['author']['username']} ({tweet['author']['name']}):")
-            typer.echo(tweet["text"])
-            if tweet.get("createdAt"):
-                typer.echo(f"\n{context.l('date')}{tweet.get('createdAt')}")
-            typer.echo(format_stats_line(tweet, context.output))
+    if public_preview:
+        typer.echo(f"{context.p('info')}Showing X’s public post preview.", err=True)
+    if json_output or json_full:
+        typer.echo(json.dumps(tweet, indent=2))
         return
-    typer.echo(f"{context.p('err')}Failed to read tweet: {result.get('error')}", err=True)
-    raise typer.Exit(code=1)
+    typer.echo(f"@{tweet['author']['username']} ({tweet['author']['name']}):")
+    typer.echo(tweet["text"])
+    if tweet.get("createdAt"):
+        typer.echo(f"\n{context.l('date')}{tweet.get('createdAt')}")
+    if not public_preview:
+        stats = {
+            "likeCount": tweet.get("likeCount"),
+            "retweetCount": tweet.get("retweetCount"),
+            "replyCount": tweet.get("replyCount"),
+        }
+        typer.echo(format_stats_line(stats, context.output))
 
 
 @app.command("replies")
@@ -1005,22 +1019,13 @@ def query_ids_command(
     fresh: bool = typer.Option(False, "--fresh"),
 ) -> None:
     context = _build_context(ctx)
-    operations = [
-        "CreateTweet",
-        "CreateRetweet",
-        "FavoriteTweet",
-        "TweetDetail",
-        "SearchTimeline",
-        "UserArticlesTweets",
-        "Bookmarks",
-        "Following",
-        "Followers",
-        "Likes",
-    ]
-
     if fresh:
         typer.echo(f"{context.p('info')}Refreshing GraphQL query IDs…", err=True)
-        runtime_query_ids.refresh(operations, force=True)
+        try:
+            runtime_query_ids.refresh(TARGET_QUERY_ID_OPERATIONS, force=True)
+        except QueryIdDiscoveryError as exc:
+            typer.echo(f"{context.p('err')}{exc}", err=True)
+            raise typer.Exit(code=1) from None
         typer.echo(f"{context.p('info')}Refreshing feature overrides…", err=True)
         refresh_feature_overrides_cache()
 
@@ -1032,7 +1037,7 @@ def query_ids_command(
                 json.dumps(
                     {
                         "cached": False,
-                        "cachePath": runtime_query_ids.cache_path,
+                        "cachePath": str(runtime_query_ids.cache_path),
                         "featuresPath": feature_snapshot.cachePath,
                         "features": feature_snapshot.overrides,
                     },
@@ -1078,5 +1083,7 @@ def query_ids_command(
     typer.echo(f"fetched_at: {info.snapshot.fetchedAt}")
     typer.echo(f"fresh: {'yes' if info.isFresh else 'no'}")
     typer.echo(f"ops: {len(info.snapshot.ids)}")
+    if fresh:
+        typer.echo(f"refreshed_ops: {len(info.snapshot.discovery.get('operations', []))}")
     typer.echo(f"features_path: {feature_snapshot.cachePath}")
     typer.echo(f"features: {count_feature_overrides(feature_snapshot.overrides)}")
