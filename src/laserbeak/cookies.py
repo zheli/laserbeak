@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Iterable
+from http.cookiejar import CookieJar
+from pathlib import Path
 
 import browser_cookie3
 
@@ -79,14 +82,41 @@ def _cookiejar_to_list(jar) -> list[dict]:
     return cookies
 
 
-def _load_cookiejar(source: CookieSource, profile: str | None, domain: str):
-    if source == "chrome":
-        return browser_cookie3.chrome(domain_name=domain, chrome_profile=profile)
-    if source == "firefox":
-        return browser_cookie3.firefox(domain_name=domain, profile=profile)
-    if source == "safari":
-        return browser_cookie3.safari(domain_name=domain)
-    raise ValueError(f"Unknown cookie source: {source}")
+def _chrome_cookie_file(profile: str | None) -> str | None:
+    profile_dir = Path(profile or "Default")
+    if len(profile_dir.parts) != 1 or profile_dir.anchor or profile_dir.name == "..":
+        raise browser_cookie3.BrowserCookieError("Choose a Chrome profile directory such as Default or Profile 1.")
+
+    if sys.platform == "darwin":
+        root = Path.home() / "Library" / "Application Support" / "Google" / "Chrome"
+    elif sys.platform == "win32":
+        local_app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        root = local_app_data / "Google" / "Chrome" / "User Data"
+    else:
+        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+        root = config / "google-chrome"
+
+    folder = root / profile_dir
+    for database in (folder / "Network" / "Cookies", folder / "Cookies"):
+        if database.is_file():
+            return str(database)
+    if profile:
+        raise browser_cookie3.BrowserCookieError(f"No Chrome cookie database found for profile {profile!r}.")
+    return None
+
+
+def _load_cookiejar(source: CookieSource, profile: str | None, domain: str) -> CookieJar:
+    jar: CookieJar
+    match source:
+        case "chrome":
+            jar = browser_cookie3.chrome(cookie_file=_chrome_cookie_file(profile), domain_name=domain)
+        case "firefox":
+            jar = browser_cookie3.firefox(domain_name=domain, profile=profile)
+        case "safari":
+            jar = browser_cookie3.safari(domain_name=domain)
+        case _:
+            raise ValueError(f"Unknown cookie source: {source}")
+    return jar
 
 
 def _read_twitter_cookies_from_browser(
