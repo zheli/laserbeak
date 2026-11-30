@@ -9,6 +9,7 @@ from typing import Literal, TypedDict
 
 import browser_cookie3
 
+from .credentials_file import read_credentials_file
 from .types import CookieExtractionResult, CookieSource, TwitterCookies
 
 TWITTER_COOKIE_NAMES = ("auth_token", "ct0")
@@ -187,6 +188,7 @@ def extract_cookies_from_firefox(profile: str | None = None) -> CookieExtraction
 
 def resolve_credentials(
     *,
+    credentials_file: str | Path | None = None,
     auth_token: str | None = None,
     ct0: str | None = None,
     cookie_source: CookieSource | list[CookieSource] | None = None,
@@ -194,6 +196,18 @@ def resolve_credentials(
     firefox_profile: str | None = None,
     cookie_timeout_ms: int | None = None,
 ) -> CookieExtractionResult:
+    if credentials_file is not None:
+        saved = read_credentials_file(Path(credentials_file).expanduser())
+        return {
+            "cookies": {
+                "authToken": saved["authToken"],
+                "ct0": saved["ct0"],
+                "cookieHeader": _cookie_header(saved["authToken"], saved["ct0"]),
+                "source": "credentials file",
+            },
+            "warnings": [],
+        }
+
     warnings: list[str] = []
     cookies = _build_empty()
 

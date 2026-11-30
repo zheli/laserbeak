@@ -11,6 +11,7 @@ from typing import TypedDict
 
 import httpx
 
+from .relay_query_ids import RELAY_BUNDLE_URL, VIEWER_OPERATION, discover_viewer_id
 from .x_web import PUBLIC_POST_URL, fetch_public_page
 
 _DEFAULT_CACHE_FILENAME = "query-ids-cache.json"
@@ -164,7 +165,9 @@ class RuntimeQueryIdStore:
                 ids=(current.snapshot.ids if current else {}) | refreshed,
                 discovery={
                     "pages": pages,
-                    "bundles": [url.split("/")[-1] for url in bundle_urls],
+                    "bundles": list(dict.fromkeys(
+                        [url.split("/")[-1] for url in bundle_urls] + [entry["bundle"] for entry in bundle_ids.values()]
+                    )),
                     "operations": sorted(refreshed),
                 },
             )
@@ -254,6 +257,8 @@ def _discover_operations(
             continue
         pages.append(page)
         bundles.update(dict.fromkeys(_BUNDLE_URL_REGEX.findall(html)))
+        if VIEWER_OPERATION in targets:
+            bundles.update(dict.fromkeys(RELAY_BUNDLE_URL.findall(html)))
         for pattern in _PAGE_OPERATION_PATTERNS:
             for match in pattern.finditer(html):
                 name = match["name"]
@@ -293,6 +298,10 @@ def _fetch_and_extract(
     targets: set[str],
 ) -> dict[str, dict[str, str]]:
     discovered: dict[str, dict[str, str]] = {}
+    if VIEWER_OPERATION in targets and (viewer := discover_viewer_id(fetch_impl, bundle_urls)):
+        discovered[VIEWER_OPERATION] = {"queryId": viewer[0], "bundle": viewer[1]}
+
+    bundle_urls = [url for url in bundle_urls if _BUNDLE_URL_REGEX.fullmatch(url)]
     concurrency = 6
 
     for i in range(0, len(bundle_urls), concurrency):

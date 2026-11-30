@@ -104,6 +104,7 @@ result = client.search("from:steipete", 50)
 - `laserbeak followers [--user <userId>] [-n count] [--json]` — list users that follow you (or another user).
 - `laserbeak whoami` — print which Twitter account your cookies belong to.
 - `laserbeak check` — show which credentials are available and where they were sourced from.
+- `laserbeak export-credentials <path>` — save the current session to a private JSON file.
 
 Global options:
 - `--auth-token <token>`: set the `auth_token` cookie manually.
@@ -134,9 +135,31 @@ Write operations:
 
 `laserbeak` resolves credentials in this order:
 
-1. CLI flags: `--auth-token`, `--ct0`
-2. Environment variables: `AUTH_TOKEN`, `CT0` (fallback: `TWITTER_AUTH_TOKEN`, `TWITTER_CT0`)
-3. Browser cookies via `browser-cookie3` (override via `--cookie-source` order)
+1. An explicit credential file, selected by `--credentials-file`, `LASERBEAK_CREDENTIALS_FILE`, or the
+   `credentialsFile` config key, in that order. If selected, the file is the sole source.
+2. CLI flags: `--auth-token`, `--ct0`
+3. Environment variables: `AUTH_TOKEN`, `CT0` (fallback: `TWITTER_AUTH_TOKEN`, `TWITTER_CT0`)
+4. Browser cookies via `browser-cookie3` (override via `--cookie-source` order)
+
+### Export a session for testing
+
+In a terminal that can access your signed-in browser profile, run:
+
+```bash
+uv run laserbeak --cookie-source chrome export-credentials /secure/path/laserbeak-credentials.json
+uv run laserbeak --credentials-file /secure/path/laserbeak-credentials.json whoami
+```
+
+The export uses the same `authToken` and `ct0` JSON fields as Bird. The destination directory must exist
+and the file must be new. On POSIX, Laserbeak creates it with owner-only permissions (`0600`).
+Keep this plaintext session file outside shared directories and version control.
+
+Run the opt-in, read-only live test using an exported file:
+
+```bash
+LASERBEAK_LIVE=1 LASERBEAK_CREDENTIALS_FILE=/secure/path/laserbeak-credentials.json \
+  uv run pytest tests/test_credentials_cli.py -k live_whoami
+```
 
 ## Config (JSON5)
 

@@ -4,12 +4,17 @@ import json
 import re
 from urllib.parse import urlencode
 
+import httpx
+
+from .relay_query_ids import VIEWER_OPERATION
+from .runtime_query_ids import QueryIdDiscoveryError
 from .twitter_client_base import TwitterClientBase
 from .twitter_client_constants import (
     SETTINGS_NAME_REGEX,
     SETTINGS_SCREEN_NAME_REGEX,
     SETTINGS_USER_ID_REGEX,
     TWITTER_API_BASE,
+    X_WEB_GRAPHQL_BASE,
 )
 from .twitter_client_features import build_following_features
 from .twitter_client_utils import parse_users_from_instructions
@@ -124,6 +129,10 @@ class TwitterClientUsersMixin(TwitterClientBase):
         return {"success": False, "error": last_error or "Unknown error fetching following"}
 
     def get_current_user(self) -> CurrentUserResult:
+        viewer = self._get_current_user_via_viewer()
+        if viewer.get("success"):
+            return viewer
+
         candidate_urls = [
             "https://x.com/i/api/account/settings.json",
             "https://api.twitter.com/1.1/account/settings.json",
@@ -131,12 +140,12 @@ class TwitterClientUsersMixin(TwitterClientBase):
             "https://api.twitter.com/1.1/account/verify_credentials.json?skip_status=true&include_entities=false",
         ]
 
-        last_error = None
+        last_error = viewer.get("error")
         for url in candidate_urls:
             try:
                 response = self._request("GET", url, headers=self._get_headers())
                 if response.status_code >= 400:
-                    last_error = f"HTTP {response.status_code}: {response.text[:200]}"
+                    last_error = f"HTTP {response.status_code}"
                     continue
 
                 text = response.text
@@ -145,7 +154,7 @@ class TwitterClientUsersMixin(TwitterClientBase):
                 )
                 screen_name = data.get("screen_name")
                 name = data.get("name")
-                user_id = data.get("user_id") or data.get("id") or data.get("id_str")
+                user_id = data.get("user_id_str") or data.get("id_str") or data.get("user_id") or data.get("id")
 
                 if not screen_name:
                     match = re.search(SETTINGS_SCREEN_NAME_REGEX, text)
@@ -161,6 +170,7 @@ class TwitterClientUsersMixin(TwitterClientBase):
                         name = match.group(1)
 
                 if screen_name and user_id:
+                    self.client_user_id = str(user_id)
                     return {
                         "success": True,
                         "user": {
@@ -171,10 +181,48 @@ class TwitterClientUsersMixin(TwitterClientBase):
                     }
 
                 last_error = "Failed to parse current user"
-            except Exception as exc:
-                last_error = str(exc)
+            except (httpx.HTTPError, AttributeError, ValueError):
+                last_error = "Failed to read X account settings"
 
         return {"success": False, "error": last_error or "Unknown error fetching current user"}
+
+    def _get_current_user_via_viewer(self) -> CurrentUserResult:
+        variables = {
+            "__relay_internal__pv__groktabeducationenabledrelayprovider": False,
+            "__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider": True,
+        }
+        params = urlencode({"variables": json.dumps(variables)})
+        try:
+            query_id = self._get_query_id(VIEWER_OPERATION)
+            url = f"{X_WEB_GRAPHQL_BASE}/{query_id}/{VIEWER_OPERATION}?{params}"
+            response = self._request("GET", url, headers=self._get_headers())
+            if response.status_code == 404:
+                refreshed_id = self._get_query_id(VIEWER_OPERATION, refresh=True)
+                if refreshed_id != query_id:
+                    url = f"{X_WEB_GRAPHQL_BASE}/{refreshed_id}/{VIEWER_OPERATION}?{params}"
+                    response = self._request("GET", url, headers=self._get_headers())
+            if not response.is_success:
+                return {"success": False, "error": f"Viewer query returned HTTP {response.status_code}"}
+            data = response.json().get("data") or {}
+            viewer = data.get("viewer") or {}
+            result = (viewer.get("user_results") or {}).get("result") or {}
+            user_id = result.get("rest_id")
+            core = result.get("core") or {}
+            legacy = result.get("legacy") or {}
+            username = core.get("screen_name") or legacy.get("screen_name")
+            name = core.get("name") or legacy.get("name")
+        except QueryIdDiscoveryError:
+            return {"success": False, "error": "Could not discover X's viewerQuery ID"}
+        except (httpx.HTTPError, AttributeError, ValueError):
+            return {"success": False, "error": "Failed to read the viewer query response"}
+
+        if not isinstance(user_id, str) or not user_id or not isinstance(username, str) or not username:
+            return {"success": False, "error": "The viewer query did not return an authenticated user"}
+        self.client_user_id = user_id
+        return {
+            "success": True,
+            "user": {"id": user_id, "username": username, "name": name if isinstance(name, str) and name else username},
+        }
 
     def _get_following_or_followers(self, kind: str, user_id: str, count: int) -> dict:
         variables = {

@@ -14,6 +14,7 @@ from typer.main import get_command
 
 from .config import LaserbeakConfig, load_config
 from .cookies import resolve_credentials
+from .credentials_file import CredentialFileError, write_credentials_file
 from .extract import extract_bookmark_folder_id, extract_list_id, extract_tweet_id
 from .normalize import mentions_query_from_user_option, normalize_handle
 from .output import (
@@ -34,7 +35,7 @@ from .twitter_client_constants import TARGET_QUERY_ID_OPERATIONS
 from .types import CookieExtractionResult, CookieSource, TweetData
 from .x_web import read_public_post
 
-app = typer.Typer(add_completion=False)
+app = typer.Typer(add_completion=False, pretty_exceptions_show_locals=False)
 
 KNOWN_COMMANDS = {
     "tweet",
@@ -55,6 +56,7 @@ KNOWN_COMMANDS = {
     "help",
     "whoami",
     "check",
+    "export-credentials",
 }
 
 
@@ -222,6 +224,15 @@ class CliContext:
         return _resolve_quote_depth(quote_depth, self.config.quoteDepth, os.environ.get("BIRD_QUOTE_DEPTH"))
 
     def resolve_credentials_from_options(self, opts: dict) -> CookieExtractionResult:
+        credentials_file = (
+            opts.get("credentials_file") or os.environ.get("LASERBEAK_CREDENTIALS_FILE") or self.config.credentialsFile
+        )
+        if credentials_file:
+            try:
+                return resolve_credentials(credentials_file=credentials_file)
+            except CredentialFileError as exc:
+                typer.echo(f"{self.p('err')}{exc}", err=True)
+                raise typer.Exit(code=1) from None
         raw_sources = opts.get("cookie_source") or []
         parsed_sources = [_parse_cookie_source(value) for value in raw_sources] if raw_sources else []
         cookie_source = parsed_sources or _resolve_cookie_source_order(self.config.cookieSource)
@@ -290,6 +301,9 @@ def _build_context(ctx: typer.Context) -> CliContext:
 @app.callback(invoke_without_command=True)
 def main(
     ctx: typer.Context,
+    credentials_file: Annotated[
+        str | None, typer.Option("--credentials-file", help="Use a private JSON file as the sole credential source")
+    ] = None,
     auth_token: Annotated[str | None, typer.Option("--auth-token", help="Twitter auth_token cookie")] = None,
     ct0: Annotated[str | None, typer.Option("--ct0", help="Twitter ct0 cookie")] = None,
     chrome_profile: Annotated[
@@ -323,6 +337,7 @@ def main(
         ctx.obj = {}
     ctx.obj["output_opts"] = {"plain": plain, "emoji": not no_emoji, "color": not no_color}
     ctx.obj["global_opts"] = {
+        "credentials_file": credentials_file,
         "auth_token": auth_token,
         "ct0": ct0,
         "chrome_profile": chrome_profile,
@@ -1017,6 +1032,25 @@ def whoami_command(ctx: typer.Context) -> None:
     raise typer.Exit(code=1)
 
 
+@app.command("export-credentials")
+def export_credentials_command(ctx: typer.Context, destination: Path) -> None:
+    context = _build_context(ctx)
+    result = context.resolve_credentials_from_options(ctx.obj["global_opts"])
+    for warning in result["warnings"]:
+        typer.echo(f"{context.p('warn')}{warning}", err=True)
+    auth_token = result["cookies"].get("authToken")
+    ct0 = result["cookies"].get("ct0")
+    if not auth_token or not ct0:
+        typer.echo(f"{context.p('err')}Missing credentials. Sign in to X in your browser first.", err=True)
+        raise typer.Exit(code=1)
+    try:
+        write_credentials_file(destination.expanduser(), auth_token, ct0)
+    except CredentialFileError as exc:
+        typer.echo(f"{context.p('err')}{exc}", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(f"{context.p('ok')}Credentials exported. Keep this file private.")
+
+
 @app.command("check")
 def check_command(ctx: typer.Context) -> None:
     context = _build_context(ctx)
@@ -1030,12 +1064,12 @@ def check_command(ctx: typer.Context) -> None:
     auth_token = cookies.get("authToken")
     ct0 = cookies.get("ct0")
     if auth_token:
-        typer.echo(f"{context.p('ok')}auth_token: {auth_token[:10]}...")
+        typer.echo(f"{context.p('ok')}auth_token: found")
     else:
         typer.echo(f"{context.p('err')}auth_token: not found")
 
     if ct0:
-        typer.echo(f"{context.p('ok')}ct0: {ct0[:10]}...")
+        typer.echo(f"{context.p('ok')}ct0: found")
     else:
         typer.echo(f"{context.p('err')}ct0: not found")
 
@@ -1048,13 +1082,14 @@ def check_command(ctx: typer.Context) -> None:
             typer.echo(f"   - {warning}")
 
     if auth_token and ct0:
-        typer.echo(f"\n{context.p('ok')}Ready to tweet!")
+        typer.echo(f"\n{context.p('ok')}Credentials are available. Run whoami to verify the session.")
         return
 
     typer.echo(f"\n{context.p('err')}Missing credentials. Options:")
     typer.echo("   1. Login to x.com in Safari/Chrome/Firefox")
     typer.echo("   2. Set AUTH_TOKEN and CT0 environment variables")
     typer.echo("   3. Use --auth-token and --ct0 flags")
+    typer.echo("   4. Select an exported session with --credentials-file")
     raise typer.Exit(code=1)
 
 
