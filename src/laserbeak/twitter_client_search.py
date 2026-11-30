@@ -47,7 +47,11 @@ class TwitterClientSearchMixin(TwitterClientBase):
                         last_error = f"HTTP {response.status_code}"
                         continue
                     if response.status_code >= 400:
-                        return {"success": False, "error": f"HTTP {response.status_code}: {response.text[:200]}", "had404": had_404}
+                        return {
+                            "success": False,
+                            "error": f"HTTP {response.status_code}: {response.text[:200]}",
+                            "had404": had_404,
+                        }
 
                     data = response.json()
                     if data.get("errors"):

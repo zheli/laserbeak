@@ -184,7 +184,9 @@ def build_timeline_features() -> dict[str, bool]:
 
 
 def build_bookmarks_features() -> dict[str, bool]:
-    return apply_feature_overrides("bookmarks", {**build_timeline_features(), "graphql_timeline_v2_bookmark_timeline": True})
+    return apply_feature_overrides(
+        "bookmarks", {**build_timeline_features(), "graphql_timeline_v2_bookmark_timeline": True}
+    )
 
 
 def build_likes_features() -> dict[str, bool]:

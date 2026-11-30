@@ -22,8 +22,8 @@ class TweetMedia(TypedDict, total=False):
     type: Literal["photo", "video", "animated_gif"]
     url: str
     previewUrl: str
-    width: int
-    height: int
+    width: int | None
+    height: int | None
     videoUrl: str
     durationMs: int
 
@@ -37,15 +37,15 @@ class TweetData(TypedDict, total=False):
     id: str
     text: str
     author: TweetAuthor
-    authorId: str
-    createdAt: str
-    replyCount: int
-    retweetCount: int
-    likeCount: int
-    conversationId: str
-    inReplyToStatusId: str
-    quotedTweet: TweetData
-    media: list[TweetMedia]
+    authorId: str | None
+    createdAt: str | None
+    replyCount: int | None
+    retweetCount: int | None
+    likeCount: int | None
+    conversationId: str | None
+    inReplyToStatusId: str | None
+    quotedTweet: TweetData | None
+    media: list[TweetMedia] | None
     _raw: dict
 
 
@@ -72,12 +72,12 @@ class TwitterUser(TypedDict, total=False):
     id: str
     username: str
     name: str
-    description: str
-    followersCount: int
-    followingCount: int
-    isBlueVerified: bool
-    profileImageUrl: str
-    createdAt: str
+    description: str | None
+    followersCount: int | None
+    followingCount: int | None
+    isBlueVerified: bool | None
+    profileImageUrl: str | None
+    createdAt: str | None
 
 
 class FollowingResult(TypedDict, total=False):
@@ -123,5 +123,5 @@ class ListsResult(TypedDict, total=False):
 class TwitterClientOptions(TypedDict, total=False):
     cookies: TwitterCookies
     userAgent: str
-    timeoutMs: int
-    quoteDepth: int
+    timeoutMs: int | None
+    quoteDepth: int | None

@@ -27,7 +27,9 @@ class TwitterClientTimelinesMixin(TwitterClientBase):
     def get_bookmarks(self, count: int = 20, *, include_raw: bool = False) -> dict:
         return self._get_bookmarks_paged(count, include_raw=include_raw)
 
-    def get_all_bookmarks(self, *, include_raw: bool = False, max_pages: int | None = None, cursor: str | None = None) -> dict:
+    def get_all_bookmarks(
+        self, *, include_raw: bool = False, max_pages: int | None = None, cursor: str | None = None
+    ) -> dict:
         return self._get_bookmarks_paged(float("inf"), include_raw=include_raw, max_pages=max_pages, cursor=cursor)
 
     def get_likes(self, count: int = 20, *, include_raw: bool = False) -> dict:
@@ -58,7 +60,11 @@ class TwitterClientTimelinesMixin(TwitterClientBase):
                         last_error = f"HTTP {response.status_code}"
                         continue
                     if response.status_code >= 400:
-                        return {"success": False, "error": f"HTTP {response.status_code}: {response.text[:200]}", "had404": had_404}
+                        return {
+                            "success": False,
+                            "error": f"HTTP {response.status_code}: {response.text[:200]}",
+                            "had404": had_404,
+                        }
 
                     data = response.json()
                     if data.get("errors"):
@@ -76,7 +82,9 @@ class TwitterClientTimelinesMixin(TwitterClientBase):
                         .get("timeline", {})
                         .get("instructions")
                     )
-                    tweets = parse_tweets_from_instructions(instructions, quote_depth=self.quote_depth, include_raw=include_raw)
+                    tweets = parse_tweets_from_instructions(
+                        instructions, quote_depth=self.quote_depth, include_raw=include_raw
+                    )
                     return {"success": True, "tweets": tweets, "had404": had_404}
                 except Exception as exc:
                     last_error = str(exc)
@@ -146,7 +154,11 @@ class TwitterClientTimelinesMixin(TwitterClientBase):
                         last_error = f"HTTP {response.status_code}"
                         continue
                     if response.status_code >= 400:
-                        return {"success": False, "error": f"HTTP {response.status_code}: {response.text[:200]}", "had404": had_404}
+                        return {
+                            "success": False,
+                            "error": f"HTTP {response.status_code}: {response.text[:200]}",
+                            "had404": had_404,
+                        }
 
                     data = response.json()
                     instructions = (
@@ -155,7 +167,9 @@ class TwitterClientTimelinesMixin(TwitterClientBase):
                         .get("timeline", {})
                         .get("instructions")
                     )
-                    page_tweets = parse_tweets_from_instructions(instructions, quote_depth=self.quote_depth, include_raw=include_raw)
+                    page_tweets = parse_tweets_from_instructions(
+                        instructions, quote_depth=self.quote_depth, include_raw=include_raw
+                    )
                     cursor_value = extract_cursor_from_instructions(instructions)
                     if data.get("errors") and not instructions:
                         last_error = ", ".join(err.get("message", "") for err in data.get("errors", []))

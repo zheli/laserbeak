@@ -6,6 +6,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Annotated
 
 import click
 import typer
@@ -16,6 +17,9 @@ from .cookies import resolve_credentials
 from .extract import extract_bookmark_folder_id, extract_list_id, extract_tweet_id
 from .normalize import mentions_query_from_user_option, normalize_handle
 from .output import (
+    LabelKind,
+    OutputConfig,
+    StatusKind,
     format_stats_line,
     format_tweet_url_line,
     label_prefix,
@@ -23,10 +27,12 @@ from .output import (
     status_prefix,
 )
 from .runtime_features import get_feature_overrides_snapshot, refresh_feature_overrides_cache
-from .runtime_query_ids import runtime_query_ids
+from .runtime_query_ids import QueryIdDiscoveryError, runtime_query_ids
 from .styles import style_text
 from .twitter_client import TwitterClient
-from .types import TweetData
+from .twitter_client_constants import TARGET_QUERY_ID_OPERATIONS
+from .types import CookieExtractionResult, CookieSource, TweetData
+from .x_web import read_public_post
 
 app = typer.Typer(add_completion=False)
 
@@ -52,18 +58,23 @@ KNOWN_COMMANDS = {
 }
 
 
-def _parse_cookie_source(value: str) -> str:
-    normalized = value.strip().lower()
-    if normalized in {"safari", "chrome", "firefox"}:
-        return normalized
-    raise typer.BadParameter(f"Invalid --cookie-source '{value}'. Allowed: safari, chrome, firefox.")
+def _parse_cookie_source(value: str) -> CookieSource:
+    match value.strip().lower():
+        case "safari":
+            return "safari"
+        case "chrome":
+            return "chrome"
+        case "firefox":
+            return "firefox"
+        case _:
+            raise typer.BadParameter(f"Invalid --cookie-source '{value}'. Allowed: safari, chrome, firefox.")
 
 
-def _resolve_cookie_source_order(input_value: object) -> list[str] | None:
+def _resolve_cookie_source_order(input_value: object) -> list[CookieSource] | None:
     if isinstance(input_value, str):
         return [_parse_cookie_source(input_value)]
     if isinstance(input_value, list):
-        result: list[str] = []
+        result: list[CookieSource] = []
         for entry in input_value:
             if isinstance(entry, str):
                 result.append(_parse_cookie_source(entry))
@@ -125,7 +136,7 @@ class MediaSpec:
 @dataclass
 class CliContext:
     is_tty: bool
-    output: object
+    output: OutputConfig
     config: LaserbeakConfig
 
     def colors(self, *, color: str | None = None, bold: bool = False) -> Callable[[str], str]:
@@ -173,7 +184,7 @@ class CliContext:
     def accent(self):
         return self.colors(color="green")
 
-    def p(self, kind: str) -> str:
+    def p(self, kind: StatusKind) -> str:
         prefix = status_prefix(kind, self.output)
         if self.output.plain or not self.output.color:
             return prefix
@@ -185,7 +196,7 @@ class CliContext:
         }.get(kind, "gray")
         return style_text(prefix, color=color, enabled=self.is_tty and self.output.color)
 
-    def l(self, kind: str) -> str:
+    def label(self, kind: LabelKind) -> str:
         prefix = label_prefix(kind, self.output)
         if self.output.plain or not self.output.color:
             return prefix
@@ -210,7 +221,7 @@ class CliContext:
     def resolve_quote_depth_from_options(self, quote_depth: str | None) -> int | None:
         return _resolve_quote_depth(quote_depth, self.config.quoteDepth, os.environ.get("BIRD_QUOTE_DEPTH"))
 
-    def resolve_credentials_from_options(self, opts: dict) -> dict:
+    def resolve_credentials_from_options(self, opts: dict) -> CookieExtractionResult:
         raw_sources = opts.get("cookie_source") or []
         parsed_sources = [_parse_cookie_source(value) for value in raw_sources] if raw_sources else []
         cookie_source = parsed_sources or _resolve_cookie_source_order(self.config.cookieSource)
@@ -245,7 +256,14 @@ class CliContext:
             raise ValueError("Maximum 4 media attachments")
         return specs
 
-    def print_tweets(self, tweets: list[TweetData], *, json_output: bool = False, empty_message: str | None = None, show_separator: bool = True) -> None:
+    def print_tweets(
+        self,
+        tweets: list[TweetData],
+        *,
+        json_output: bool = False,
+        empty_message: str | None = None,
+        show_separator: bool = True,
+    ) -> None:
         if json_output:
             print(json.dumps(tweets, indent=2))
             return
@@ -256,8 +274,8 @@ class CliContext:
             print(f"\n@{tweet['author']['username']} ({tweet['author']['name']}):")
             print(tweet["text"])
             if tweet.get("createdAt"):
-                print(f"{self.l('date')}{tweet['createdAt']}")
-            print(f"{self.l('url')}https://x.com/{tweet['author']['username']}/status/{tweet['id']}")
+                print(f"{self.label('date')}{tweet['createdAt']}")
+            print(f"{self.label('url')}https://x.com/{tweet['author']['username']}/status/{tweet['id']}")
             if show_separator:
                 print("-" * 50)
 
@@ -272,19 +290,34 @@ def _build_context(ctx: typer.Context) -> CliContext:
 @app.callback(invoke_without_command=True)
 def main(
     ctx: typer.Context,
-    auth_token: str | None = typer.Option(None, "--auth-token", help="Twitter auth_token cookie"),
-    ct0: str | None = typer.Option(None, "--ct0", help="Twitter ct0 cookie"),
-    chrome_profile: str | None = typer.Option(None, "--chrome-profile", help="Chrome profile name for cookie extraction"),
-    firefox_profile: str | None = typer.Option(None, "--firefox-profile", help="Firefox profile name for cookie extraction"),
-    cookie_timeout: str | None = typer.Option(None, "--cookie-timeout", help="Cookie extraction timeout in milliseconds"),
-    cookie_source: list[str] = typer.Option(None, "--cookie-source", help="Cookie source for browser cookie extraction (repeatable)"),
-    media: list[str] = typer.Option(None, "--media", help="Attach media file (repeatable, up to 4 images or 1 video)"),
-    alt: list[str] = typer.Option(None, "--alt", help="Alt text for the corresponding --media (repeatable)"),
-    timeout: str | None = typer.Option(None, "--timeout", help="Request timeout in milliseconds"),
-    quote_depth: str | None = typer.Option(None, "--quote-depth", help="Max quoted tweet depth (default: 1; 0 disables)"),
-    plain: bool = typer.Option(False, "--plain", help="Plain output (stable, no emoji, no color)"),
-    no_emoji: bool = typer.Option(False, "--no-emoji", help="Disable emoji output"),
-    no_color: bool = typer.Option(False, "--no-color", help="Disable ANSI colors (or set NO_COLOR)"),
+    auth_token: Annotated[str | None, typer.Option("--auth-token", help="Twitter auth_token cookie")] = None,
+    ct0: Annotated[str | None, typer.Option("--ct0", help="Twitter ct0 cookie")] = None,
+    chrome_profile: Annotated[
+        str | None, typer.Option("--chrome-profile", help="Chrome profile name for cookie extraction")
+    ] = None,
+    firefox_profile: Annotated[
+        str | None, typer.Option("--firefox-profile", help="Firefox profile name for cookie extraction")
+    ] = None,
+    cookie_timeout: Annotated[
+        str | None, typer.Option("--cookie-timeout", help="Cookie extraction timeout in milliseconds")
+    ] = None,
+    cookie_source: Annotated[
+        list[str] | None,
+        typer.Option("--cookie-source", help="Cookie source for browser cookie extraction (repeatable)"),
+    ] = None,
+    media: Annotated[
+        list[str] | None, typer.Option("--media", help="Attach media file (repeatable, up to 4 images or 1 video)")
+    ] = None,
+    alt: Annotated[
+        list[str] | None, typer.Option("--alt", help="Alt text for the corresponding --media (repeatable)")
+    ] = None,
+    timeout: Annotated[str | None, typer.Option("--timeout", help="Request timeout in milliseconds")] = None,
+    quote_depth: Annotated[
+        str | None, typer.Option("--quote-depth", help="Max quoted tweet depth (default: 1; 0 disables)")
+    ] = None,
+    plain: Annotated[bool, typer.Option("--plain", help="Plain output (stable, no emoji, no color)")] = False,
+    no_emoji: Annotated[bool, typer.Option("--no-emoji", help="Disable emoji output")] = False,
+    no_color: Annotated[bool, typer.Option("--no-color", help="Disable ANSI colors (or set NO_COLOR)")] = False,
 ):
     if ctx.obj is None:
         ctx.obj = {}
@@ -306,12 +339,12 @@ def main(
 
 
 @app.command("help")
-def help_command(ctx: typer.Context, command: str | None = typer.Argument(None)) -> None:
+def help_command(ctx: typer.Context, command: Annotated[str | None, typer.Argument()] = None) -> None:
     click_cmd = get_command(app)
     if not command:
         typer.echo(click_cmd.get_help(ctx))
         return
-    subcommand = click_cmd.get_command(ctx, command)
+    subcommand = click_cmd.get_command(ctx, command) if isinstance(click_cmd, click.Group) else None
     if subcommand is None:
         typer.echo(f"Unknown command: {command}", err=True)
         raise typer.Exit(code=2)
@@ -330,7 +363,7 @@ def tweet_command(ctx: typer.Context, text: str) -> None:
         media_specs = context.load_media(opts.get("media", []), opts.get("alt", []))
     except Exception as exc:
         typer.echo(f"{context.p('err')}{exc}", err=True)
-        raise typer.Exit(code=1)
+        raise typer.Exit(code=1) from None
 
     res = context.resolve_credentials_from_options(opts)
     for warning in res["warnings"]:
@@ -341,21 +374,22 @@ def tweet_command(ctx: typer.Context, text: str) -> None:
         typer.echo(f"{context.p('err')}Missing required credentials", err=True)
         raise typer.Exit(code=1)
     if cookies.get("source"):
-        typer.echo(f"{context.l('source')}{cookies.get('source')}", err=True)
+        typer.echo(f"{context.label('source')}{cookies.get('source')}", err=True)
 
     client = TwitterClient({"cookies": cookies, "timeoutMs": timeout_ms, "quoteDepth": quote_depth})
     media_ids = []
     for item in media_specs:
         upload = client.upload_media(data=item.buffer, mime_type=item.mime, alt=item.alt)
-        if not upload.get("success") or not upload.get("mediaId"):
+        media_id = upload.get("mediaId")
+        if not upload.get("success") or not media_id:
             typer.echo(f"{context.p('err')}Media upload failed: {upload.get('error') or 'Unknown error'}", err=True)
             raise typer.Exit(code=1)
-        media_ids.append(upload.get("mediaId"))
+        media_ids.append(media_id)
 
     result = client.tweet(text, media_ids)
     if result.get("success"):
         typer.echo(f"{context.p('ok')}Tweet posted successfully!")
-        typer.echo(format_tweet_url_line(result.get("tweetId"), context.output))
+        typer.echo(format_tweet_url_line(result["tweetId"], context.output))
         return
     typer.echo(f"{context.p('err')}Failed to post tweet: {result.get('error')}", err=True)
     raise typer.Exit(code=1)
@@ -372,7 +406,7 @@ def reply_command(ctx: typer.Context, tweet_id_or_url: str, text: str) -> None:
         media_specs = context.load_media(opts.get("media", []), opts.get("alt", []))
     except Exception as exc:
         typer.echo(f"{context.p('err')}{exc}", err=True)
-        raise typer.Exit(code=1)
+        raise typer.Exit(code=1) from None
 
     tweet_id = extract_tweet_id(tweet_id_or_url)
     res = context.resolve_credentials_from_options(opts)
@@ -384,7 +418,7 @@ def reply_command(ctx: typer.Context, tweet_id_or_url: str, text: str) -> None:
         typer.echo(f"{context.p('err')}Missing required credentials", err=True)
         raise typer.Exit(code=1)
     if cookies.get("source"):
-        typer.echo(f"{context.l('source')}{cookies.get('source')}", err=True)
+        typer.echo(f"{context.label('source')}{cookies.get('source')}", err=True)
 
     typer.echo(f"{context.p('info')}Replying to tweet: {tweet_id}", err=True)
 
@@ -392,15 +426,16 @@ def reply_command(ctx: typer.Context, tweet_id_or_url: str, text: str) -> None:
     media_ids = []
     for item in media_specs:
         upload = client.upload_media(data=item.buffer, mime_type=item.mime, alt=item.alt)
-        if not upload.get("success") or not upload.get("mediaId"):
+        media_id = upload.get("mediaId")
+        if not upload.get("success") or not media_id:
             typer.echo(f"{context.p('err')}Media upload failed: {upload.get('error') or 'Unknown error'}", err=True)
             raise typer.Exit(code=1)
-        media_ids.append(upload.get("mediaId"))
+        media_ids.append(media_id)
 
     result = client.reply(text, tweet_id, media_ids)
     if result.get("success"):
         typer.echo(f"{context.p('ok')}Reply posted successfully!")
-        typer.echo(format_tweet_url_line(result.get("tweetId"), context.output))
+        typer.echo(format_tweet_url_line(result["tweetId"], context.output))
         return
     typer.echo(f"{context.p('err')}Failed to post reply: {result.get('error')}", err=True)
     raise typer.Exit(code=1)
@@ -420,29 +455,41 @@ def read_command(
     tweet_id = extract_tweet_id(tweet_id_or_url)
 
     res = context.resolve_credentials_from_options(opts)
-    for warning in res["warnings"]:
-        typer.echo(f"{context.p('warn')}{warning}", err=True)
     cookies = res["cookies"]
-    if not cookies.get("authToken") or not cookies.get("ct0"):
-        typer.echo(f"{context.p('err')}Missing required credentials", err=True)
+    tweet: TweetData | None = None
+    error = "Missing required credentials and no public preview available"
+    if cookies.get("authToken") and cookies.get("ct0"):
+        client = TwitterClient({"cookies": cookies, "timeoutMs": timeout_ms, "quoteDepth": quote_depth})
+        result = client.get_tweet(tweet_id, include_raw=json_full)
+        if result.get("success"):
+            tweet = result.get("tweet")
+        error = result.get("error") or "Tweet unavailable"
+
+    public_preview = tweet is None
+    if public_preview:
+        tweet = read_public_post(tweet_id, timeout_ms=timeout_ms, include_raw=json_full)
+    if tweet is None:
+        for warning in res["warnings"]:
+            typer.echo(f"{context.p('warn')}{warning}", err=True)
+        typer.echo(f"{context.p('err')}Failed to read tweet: {error}", err=True)
         raise typer.Exit(code=1)
 
-    client = TwitterClient({"cookies": cookies, "timeoutMs": timeout_ms, "quoteDepth": quote_depth})
-    include_raw = json_full
-    result = client.get_tweet(tweet_id, include_raw=include_raw)
-    if result.get("success") and result.get("tweet"):
-        if json_output or json_full:
-            typer.echo(json.dumps(result.get("tweet"), indent=2))
-        else:
-            tweet = result["tweet"]
-            typer.echo(f"@{tweet['author']['username']} ({tweet['author']['name']}):")
-            typer.echo(tweet["text"])
-            if tweet.get("createdAt"):
-                typer.echo(f"\n{context.l('date')}{tweet.get('createdAt')}")
-            typer.echo(format_stats_line(tweet, context.output))
+    if public_preview:
+        typer.echo(f"{context.p('info')}Showing X’s public post preview.", err=True)
+    if json_output or json_full:
+        typer.echo(json.dumps(tweet, indent=2))
         return
-    typer.echo(f"{context.p('err')}Failed to read tweet: {result.get('error')}", err=True)
-    raise typer.Exit(code=1)
+    typer.echo(f"@{tweet['author']['username']} ({tweet['author']['name']}):")
+    typer.echo(tweet["text"])
+    if tweet.get("createdAt"):
+        typer.echo(f"\n{context.label('date')}{tweet.get('createdAt')}")
+    if not public_preview:
+        stats = {
+            "likeCount": tweet.get("likeCount"),
+            "retweetCount": tweet.get("retweetCount"),
+            "replyCount": tweet.get("replyCount"),
+        }
+        typer.echo(format_stats_line(stats, context.output))
 
 
 @app.command("replies")
@@ -470,7 +517,7 @@ def replies_command(
     include_raw = json_full
     result = client.get_replies(tweet_id, include_raw=include_raw)
     if result.get("success") and result.get("tweets") is not None:
-        context.print_tweets(result.get("tweets"), json_output=json_output or json_full, empty_message="No replies found.")
+        context.print_tweets(result["tweets"], json_output=json_output or json_full, empty_message="No replies found.")
         return
     typer.echo(f"{context.p('err')}Failed to fetch replies: {result.get('error')}", err=True)
     raise typer.Exit(code=1)
@@ -501,7 +548,9 @@ def thread_command(
     include_raw = json_full
     result = client.get_thread(tweet_id, include_raw=include_raw)
     if result.get("success") and result.get("tweets") is not None:
-        context.print_tweets(result.get("tweets"), json_output=json_output or json_full, empty_message="No thread tweets found.")
+        context.print_tweets(
+            result["tweets"], json_output=json_output or json_full, empty_message="No thread tweets found."
+        )
         return
     typer.echo(f"{context.p('err')}Failed to fetch thread: {result.get('error')}", err=True)
     raise typer.Exit(code=1)
@@ -532,7 +581,7 @@ def search_command(
     include_raw = json_full
     result = client.search(query, count, include_raw=include_raw)
     if result.get("success") and result.get("tweets") is not None:
-        context.print_tweets(result.get("tweets"), json_output=json_output or json_full, empty_message="No tweets found.")
+        context.print_tweets(result["tweets"], json_output=json_output or json_full, empty_message="No tweets found.")
         return
     typer.echo(f"{context.p('err')}Search failed: {result.get('error')}", err=True)
     raise typer.Exit(code=1)
@@ -574,7 +623,8 @@ def mentions_command(
             query = f"@{handle}"
         else:
             typer.echo(
-                f"{context.p('err')}Could not determine current user ({who.get('error') or 'Unknown error'}). Use --user <handle>.",
+                f"{context.p('err')}Could not determine current user "
+                f"({who.get('error') or 'Unknown error'}). Use --user <handle>.",
                 err=True,
             )
             raise typer.Exit(code=1)
@@ -582,7 +632,7 @@ def mentions_command(
     include_raw = json_full
     result = client.search(query, count, include_raw=include_raw)
     if result.get("success") and result.get("tweets") is not None:
-        context.print_tweets(result.get("tweets"), json_output=json_output or json_full, empty_message="No mentions found.")
+        context.print_tweets(result["tweets"], json_output=json_output or json_full, empty_message="No mentions found.")
         return
     typer.echo(f"{context.p('err')}Failed to fetch mentions: {result.get('error')}", err=True)
     raise typer.Exit(code=1)
@@ -654,7 +704,7 @@ def bookmarks_command(
         if is_json and use_pagination:
             typer.echo(json.dumps({"tweets": result.get("tweets"), "nextCursor": result.get("nextCursor")}, indent=2))
         else:
-            context.print_tweets(result.get("tweets"), json_output=is_json, empty_message=empty_message)
+            context.print_tweets(result["tweets"], json_output=is_json, empty_message=empty_message)
         return
 
     typer.echo(f"{context.p('err')}Failed to fetch bookmarks: {result.get('error')}", err=True)
@@ -662,7 +712,7 @@ def bookmarks_command(
 
 
 @app.command("unbookmark")
-def unbookmark_command(ctx: typer.Context, tweet_ids: list[str] = typer.Argument(...)) -> None:
+def unbookmark_command(ctx: typer.Context, tweet_ids: Annotated[list[str], typer.Argument()]) -> None:
     context = _build_context(ctx)
     opts = ctx.obj["global_opts"]
     timeout_ms = context.resolve_timeout_from_options(opts.get("timeout"))
@@ -788,7 +838,7 @@ def list_timeline_command(
         if is_json and use_pagination:
             typer.echo(json.dumps({"tweets": result.get("tweets"), "nextCursor": result.get("nextCursor")}, indent=2))
         else:
-            context.print_tweets(result.get("tweets"), json_output=is_json, empty_message="No tweets found in this list.")
+            context.print_tweets(result["tweets"], json_output=is_json, empty_message="No tweets found in this list.")
         return
 
     typer.echo(f"{context.p('err')}Failed to fetch list timeline: {result.get('error')}", err=True)
@@ -819,7 +869,9 @@ def following_command(
     if not user_id:
         current = client.get_current_user()
         if not current.get("success") or not current.get("user"):
-            typer.echo(f"{context.p('err')}Failed to get current user: {current.get('error') or 'Unknown error'}", err=True)
+            typer.echo(
+                f"{context.p('err')}Failed to get current user: {current.get('error') or 'Unknown error'}", err=True
+            )
             raise typer.Exit(code=1)
         user_id = current["user"]["id"]
 
@@ -869,7 +921,9 @@ def followers_command(
     if not user_id:
         current = client.get_current_user()
         if not current.get("success") or not current.get("user"):
-            typer.echo(f"{context.p('err')}Failed to get current user: {current.get('error') or 'Unknown error'}", err=True)
+            typer.echo(
+                f"{context.p('err')}Failed to get current user: {current.get('error') or 'Unknown error'}", err=True
+            )
             raise typer.Exit(code=1)
         user_id = current["user"]["id"]
 
@@ -919,7 +973,9 @@ def likes_command(
     include_raw = json_full
     result = client.get_likes(count, include_raw=include_raw)
     if result.get("success") and result.get("tweets") is not None:
-        context.print_tweets(result.get("tweets"), json_output=json_output or json_full, empty_message="No liked tweets found.")
+        context.print_tweets(
+            result["tweets"], json_output=json_output or json_full, empty_message="No liked tweets found."
+        )
         return
     typer.echo(f"{context.p('err')}Failed to fetch likes: {result.get('error')}", err=True)
     raise typer.Exit(code=1)
@@ -941,7 +997,7 @@ def whoami_command(ctx: typer.Context) -> None:
         raise typer.Exit(code=1)
 
     if cookies.get("source"):
-        typer.echo(f"{context.l('source')}{cookies.get('source')}", err=True)
+        typer.echo(f"{context.label('source')}{cookies.get('source')}", err=True)
 
     client = TwitterClient({"cookies": cookies, "timeoutMs": timeout_ms, "quoteDepth": quote_depth})
     result = client.get_current_user()
@@ -949,13 +1005,15 @@ def whoami_command(ctx: typer.Context) -> None:
 
     if result.get("success") and result.get("user"):
         user = result["user"]
-        typer.echo(f"{context.l('user')}@{user['username']} ({user['name']})")
-        typer.echo(f"{context.l('userId')}{user['id']}")
-        typer.echo(f"{context.l('engine')}graphql")
-        typer.echo(f"{context.l('credentials')}{credential_source}")
+        typer.echo(f"{context.label('user')}@{user['username']} ({user['name']})")
+        typer.echo(f"{context.label('userId')}{user['id']}")
+        typer.echo(f"{context.label('engine')}graphql")
+        typer.echo(f"{context.label('credentials')}{credential_source}")
         return
 
-    typer.echo(f"{context.p('err')}Failed to determine current user: {result.get('error') or 'Unknown error'}", err=True)
+    typer.echo(
+        f"{context.p('err')}Failed to determine current user: {result.get('error') or 'Unknown error'}", err=True
+    )
     raise typer.Exit(code=1)
 
 
@@ -969,25 +1027,27 @@ def check_command(ctx: typer.Context) -> None:
     typer.echo("-" * 40)
 
     cookies = res["cookies"]
-    if cookies.get("authToken"):
-        typer.echo(f"{context.p('ok')}auth_token: {cookies.get('authToken')[:10]}...")
+    auth_token = cookies.get("authToken")
+    ct0 = cookies.get("ct0")
+    if auth_token:
+        typer.echo(f"{context.p('ok')}auth_token: {auth_token[:10]}...")
     else:
         typer.echo(f"{context.p('err')}auth_token: not found")
 
-    if cookies.get("ct0"):
-        typer.echo(f"{context.p('ok')}ct0: {cookies.get('ct0')[:10]}...")
+    if ct0:
+        typer.echo(f"{context.p('ok')}ct0: {ct0[:10]}...")
     else:
         typer.echo(f"{context.p('err')}ct0: not found")
 
     if cookies.get("source"):
-        typer.echo(f"{context.l('source')}{cookies.get('source')}")
+        typer.echo(f"{context.label('source')}{cookies.get('source')}")
 
     if res["warnings"]:
         typer.echo(f"\n{context.p('warn')}Warnings:")
         for warning in res["warnings"]:
             typer.echo(f"   - {warning}")
 
-    if cookies.get("authToken") and cookies.get("ct0"):
+    if auth_token and ct0:
         typer.echo(f"\n{context.p('ok')}Ready to tweet!")
         return
 
@@ -1005,22 +1065,13 @@ def query_ids_command(
     fresh: bool = typer.Option(False, "--fresh"),
 ) -> None:
     context = _build_context(ctx)
-    operations = [
-        "CreateTweet",
-        "CreateRetweet",
-        "FavoriteTweet",
-        "TweetDetail",
-        "SearchTimeline",
-        "UserArticlesTweets",
-        "Bookmarks",
-        "Following",
-        "Followers",
-        "Likes",
-    ]
-
     if fresh:
         typer.echo(f"{context.p('info')}Refreshing GraphQL query IDs…", err=True)
-        runtime_query_ids.refresh(operations, force=True)
+        try:
+            runtime_query_ids.refresh(TARGET_QUERY_ID_OPERATIONS, force=True)
+        except QueryIdDiscoveryError as exc:
+            typer.echo(f"{context.p('err')}{exc}", err=True)
+            raise typer.Exit(code=1) from None
         typer.echo(f"{context.p('info')}Refreshing feature overrides…", err=True)
         refresh_feature_overrides_cache()
 
@@ -1032,7 +1083,7 @@ def query_ids_command(
                 json.dumps(
                     {
                         "cached": False,
-                        "cachePath": runtime_query_ids.cache_path,
+                        "cachePath": str(runtime_query_ids.cache_path),
                         "featuresPath": feature_snapshot.cachePath,
                         "features": feature_snapshot.overrides,
                     },
@@ -1078,5 +1129,7 @@ def query_ids_command(
     typer.echo(f"fetched_at: {info.snapshot.fetchedAt}")
     typer.echo(f"fresh: {'yes' if info.isFresh else 'no'}")
     typer.echo(f"ops: {len(info.snapshot.ids)}")
+    if fresh:
+        typer.echo(f"refreshed_ops: {len(info.snapshot.discovery.get('operations', []))}")
     typer.echo(f"features_path: {feature_snapshot.cachePath}")
     typer.echo(f"features: {count_feature_overrides(feature_snapshot.overrides)}")

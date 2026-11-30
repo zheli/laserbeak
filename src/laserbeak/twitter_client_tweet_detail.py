@@ -4,6 +4,8 @@ import json
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlencode
 
+from httpx import Response
+
 from .twitter_client_base import TwitterClientBase
 from .twitter_client_constants import TWITTER_API_BASE
 from .twitter_client_features import build_article_features, build_article_field_toggles, build_tweet_detail_features
@@ -14,6 +16,7 @@ from .twitter_client_utils import (
     map_tweet_result,
     parse_tweets_from_instructions,
 )
+from .types import TweetData
 
 
 class TwitterClientTweetDetailMixin(TwitterClientBase):
@@ -110,7 +113,7 @@ class TwitterClientTweetDetailMixin(TwitterClientBase):
 
         params = urlencode({"variables": json.dumps(variables), "features": json.dumps(features)})
 
-        def parse_response(response):
+        def parse_response(response: Response) -> dict:
             if response.status_code >= 400:
                 return {"success": False, "error": f"HTTP {response.status_code}: {response.text[:200]}"}
             data = response.json()
@@ -122,7 +125,7 @@ class TwitterClientTweetDetailMixin(TwitterClientBase):
             last_error = None
             had_404 = False
 
-            def try_once():
+            def try_once() -> dict:
                 nonlocal last_error, had_404
                 query_ids = self._get_tweet_detail_query_ids()
                 for query_id in query_ids:
@@ -213,7 +216,7 @@ class TwitterClientTweetDetailMixin(TwitterClientBase):
         root_id = (target or {}).get("conversationId") or tweet_id
         thread = [tweet for tweet in tweets if tweet.get("conversationId") == root_id]
 
-        def sort_key(tweet: dict) -> float:
+        def sort_key(tweet: TweetData) -> float:
             value = tweet.get("createdAt")
             if not value:
                 return 0.0

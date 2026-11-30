@@ -125,6 +125,9 @@ Global options:
 GraphQL mode uses your existing X/Twitter web session (no password prompt). It sends requests to internal
 X endpoints and authenticates via cookies (`auth_token`, `ct0`).
 
+For `read`, Laserbeak can fall back to the public X post preview if GraphQL is unavailable. A preview
+can omit full text, media, and engagement counts. Other authenticated commands still require a session.
+
 Write operations:
 - `tweet`/`reply` primarily use GraphQL (`CreateTweet`).
 - If GraphQL returns error `226` (“automated request”), `laserbeak` falls back to the legacy `statuses/update.json` endpoint.

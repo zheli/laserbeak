@@ -7,13 +7,18 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 import httpx
+
+from .x_web import PUBLIC_POST_URL, fetch_public_page
 
 _DEFAULT_CACHE_FILENAME = "query-ids-cache.json"
 _DEFAULT_TTL_MS = 24 * 60 * 60 * 1000
 
 _DISCOVERY_PAGES = [
+    PUBLIC_POST_URL.format(tweet_id="20"),
+    "https://x.com/X",
     "https://x.com/?lang=en",
     "https://x.com/explore",
     "https://x.com/notifications",
@@ -22,8 +27,20 @@ _DISCOVERY_PAGES = [
 
 _BUNDLE_URL_REGEX = re.compile(r"https://abs\.twimg\.com/responsive-web/client-web(?:-legacy)?/[A-Za-z0-9.-]+\.js")
 _QUERY_ID_REGEX = re.compile(r"^[a-zA-Z0-9_-]+$")
+_PAGE_OPERATION_PATTERNS = (
+    re.compile(
+        r'\bkey:\s*"(?P<id>[A-Za-z0-9_-]+)\{(?:[^"\\]|\\.)*\}"\s*,\s*name:\s*"(?P<name>[A-Za-z0-9_]+)"'
+    ),
+    re.compile(r'\bid:\s*"(?P<id>[A-Za-z0-9_-]+)"\s*,\s*name:\s*"(?P<name>[A-Za-z0-9_]+)"\s*,\s*variables:'),
+)
 
-_OPERATION_PATTERNS = [
+class _OperationPattern(TypedDict):
+    regex: re.Pattern[str]
+    operation_group: int
+    query_id_group: int
+
+
+_OPERATION_PATTERNS: list[_OperationPattern] = [
     {
         "regex": re.compile(
             r"e\.exports=\{queryId\s*:\s*[\"']([^\"']+)[\"']\s*,\s*operationName\s*:\s*[\"']([^\"']+)[\"']",
@@ -58,16 +75,6 @@ _OPERATION_PATTERNS = [
     },
 ]
 
-_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36"
-    ),
-    "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.9",
-}
-
-
 @dataclass(frozen=True)
 class RuntimeQueryIdSnapshot:
     fetchedAt: str
@@ -89,6 +96,10 @@ class RuntimeQueryIdsOptions:
     cachePath: str | None = None
     ttlMs: int | None = None
     fetchImpl: Callable[[str], str] | None = None
+
+
+class QueryIdDiscoveryError(RuntimeError):
+    pass
 
 
 class RuntimeQueryIdStore:
@@ -140,24 +151,21 @@ class RuntimeQueryIdStore:
                 return current
 
             targets = set(operation_names)
-            bundle_urls = _discover_bundles(self._fetch_impl)
-            discovered = _fetch_and_extract(self._fetch_impl, bundle_urls, targets)
-            if not discovered:
-                return current
-
-            ids: dict[str, str] = {}
-            for name in operation_names:
-                entry = discovered.get(name)
-                if entry:
-                    ids[name] = entry["queryId"]
+            page_ids, bundle_urls, pages = _discover_operations(self._fetch_impl, targets)
+            remaining = targets - page_ids.keys()
+            bundle_ids = _fetch_and_extract(self._fetch_impl, bundle_urls, remaining) if remaining else {}
+            refreshed = page_ids | {name: entry["queryId"] for name, entry in bundle_ids.items()}
+            if not refreshed:
+                raise QueryIdDiscoveryError("X did not publish any requested GraphQL operation IDs.")
 
             snapshot = RuntimeQueryIdSnapshot(
                 fetchedAt=time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
                 ttlMs=self.ttl_ms,
-                ids=ids,
+                ids=(current.snapshot.ids if current else {}) | refreshed,
                 discovery={
-                    "pages": list(_DISCOVERY_PAGES),
+                    "pages": pages,
                     "bundles": [url.split("/")[-1] for url in bundle_urls],
+                    "operations": sorted(refreshed),
                 },
             )
 
@@ -170,13 +178,6 @@ class RuntimeQueryIdStore:
     def clear_memory(self) -> None:
         self._memory_snapshot = None
         self._load_once = None
-
-
-def _fetch_text(url: str) -> str:
-    response = httpx.get(url, headers=_HEADERS, timeout=30)
-    if response.status_code >= 400:
-        raise RuntimeError(f"HTTP {response.status_code} for {url}: {response.text[:120]}")
-    return response.text
 
 
 def _resolve_default_cache_path() -> Path:
@@ -200,14 +201,18 @@ def _parse_snapshot(raw: object) -> RuntimeQueryIdSnapshot | None:
     if pages is None or bundles is None:
         return None
     normalized_ids = {k: v.strip() for k, v in ids.items() if isinstance(v, str) and v.strip()}
+    normalized_discovery = {
+        "pages": [page for page in pages if isinstance(page, str)],
+        "bundles": [bundle for bundle in bundles if isinstance(bundle, str)],
+    }
+    operations = discovery.get("operations")
+    if isinstance(operations, list):
+        normalized_discovery["operations"] = [name for name in operations if isinstance(name, str)]
     return RuntimeQueryIdSnapshot(
         fetchedAt=fetched_at,
         ttlMs=ttl_ms,
         ids=normalized_ids,
-        discovery={
-            "pages": [p for p in pages if isinstance(p, str)],
-            "bundles": [b for b in bundles if isinstance(b, str)],
-        },
+        discovery=normalized_discovery,
     )
 
 
@@ -236,19 +241,27 @@ def _parse_iso_timestamp(value: str) -> int | None:
         return None
 
 
-def _discover_bundles(fetch_impl: Callable[[str], str]) -> list[str]:
-    bundles: set[str] = set()
+def _discover_operations(
+    fetch_impl: Callable[[str], str], targets: set[str]
+) -> tuple[dict[str, str], list[str], list[str]]:
+    ids: dict[str, str] = {}
+    bundles: dict[str, None] = {}
+    pages: list[str] = []
     for page in _DISCOVERY_PAGES:
         try:
             html = fetch_impl(page)
-            for match in _BUNDLE_URL_REGEX.findall(html):
-                bundles.add(match)
-        except Exception:
+        except (httpx.HTTPError, OSError, RuntimeError):
             continue
-    discovered = list(bundles)
-    if not discovered:
-        raise RuntimeError("No client bundles discovered; x.com layout may have changed.")
-    return discovered
+        pages.append(page)
+        bundles.update(dict.fromkeys(_BUNDLE_URL_REGEX.findall(html)))
+        for pattern in _PAGE_OPERATION_PATTERNS:
+            for match in pattern.finditer(html):
+                name = match["name"]
+                if name in targets and name not in ids:
+                    ids[name] = match["id"]
+        if ids.keys() == targets:
+            break
+    return ids, list(bundles), pages
 
 
 def _extract_operations(
@@ -301,7 +314,7 @@ def _fetch_and_extract(
 
 def create_runtime_query_id_store(options: RuntimeQueryIdsOptions | None = None) -> RuntimeQueryIdStore:
     options = options or RuntimeQueryIdsOptions()
-    fetch_impl = options.fetchImpl or _fetch_text
+    fetch_impl = options.fetchImpl or fetch_public_page
     ttl_ms = options.ttlMs or _DEFAULT_TTL_MS
     cache_path = Path(options.cachePath).expanduser().resolve() if options.cachePath else _resolve_default_cache_path()
     return RuntimeQueryIdStore(cache_path=cache_path, ttl_ms=ttl_ms, fetch_impl=fetch_impl)

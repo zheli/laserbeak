@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Iterable
+from http.cookiejar import CookieJar
+from pathlib import Path
+from typing import Literal, TypedDict
 
 import browser_cookie3
 
@@ -27,7 +31,9 @@ def _build_empty() -> TwitterCookies:
     return {"authToken": None, "ct0": None, "cookieHeader": None, "source": None}
 
 
-def _read_env_cookie(cookies: TwitterCookies, keys: Iterable[str], field: str) -> None:
+def _read_env_cookie(
+    cookies: TwitterCookies, keys: Iterable[str], field: Literal["authToken", "ct0"]
+) -> None:
     if cookies.get(field):
         return
     for key in keys:
@@ -56,7 +62,13 @@ def _label_for_source(source: CookieSource, profile: str | None) -> str:
     return f"Firefox profile \"{profile}\"" if profile else "Firefox default profile"
 
 
-def _pick_cookie_value(cookies: list[dict], name: str) -> str | None:
+class BrowserCookie(TypedDict):
+    name: str
+    value: str | None
+    domain: str
+
+
+def _pick_cookie_value(cookies: list[BrowserCookie], name: str) -> str | None:
     matches = [c for c in cookies if c.get("name") == name and isinstance(c.get("value"), str)]
     if not matches:
         return None
@@ -72,21 +84,48 @@ def _pick_cookie_value(cookies: list[dict], name: str) -> str | None:
     return matches[0].get("value")
 
 
-def _cookiejar_to_list(jar) -> list[dict]:
-    cookies: list[dict] = []
+def _cookiejar_to_list(jar: CookieJar) -> list[BrowserCookie]:
+    cookies: list[BrowserCookie] = []
     for cookie in jar:
         cookies.append({"name": cookie.name, "value": cookie.value, "domain": cookie.domain})
     return cookies
 
 
-def _load_cookiejar(source: CookieSource, profile: str | None, domain: str):
-    if source == "chrome":
-        return browser_cookie3.chrome(domain_name=domain, chrome_profile=profile)
-    if source == "firefox":
-        return browser_cookie3.firefox(domain_name=domain, profile=profile)
-    if source == "safari":
-        return browser_cookie3.safari(domain_name=domain)
-    raise ValueError(f"Unknown cookie source: {source}")
+def _chrome_cookie_file(profile: str | None) -> str | None:
+    profile_dir = Path(profile or "Default")
+    if len(profile_dir.parts) != 1 or profile_dir.anchor or profile_dir.name == "..":
+        raise browser_cookie3.BrowserCookieError("Choose a Chrome profile directory such as Default or Profile 1.")
+
+    if sys.platform == "darwin":
+        root = Path.home() / "Library" / "Application Support" / "Google" / "Chrome"
+    elif sys.platform == "win32":
+        local_app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        root = local_app_data / "Google" / "Chrome" / "User Data"
+    else:
+        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+        root = config / "google-chrome"
+
+    folder = root / profile_dir
+    for database in (folder / "Network" / "Cookies", folder / "Cookies"):
+        if database.is_file():
+            return str(database)
+    if profile:
+        raise browser_cookie3.BrowserCookieError(f"No Chrome cookie database found for profile {profile!r}.")
+    return None
+
+
+def _load_cookiejar(source: CookieSource, profile: str | None, domain: str) -> CookieJar:
+    jar: CookieJar
+    match source:
+        case "chrome":
+            jar = browser_cookie3.chrome(cookie_file=_chrome_cookie_file(profile), domain_name=domain)
+        case "firefox":
+            jar = browser_cookie3.firefox(domain_name=domain, profile=profile)
+        case "safari":
+            jar = browser_cookie3.safari(domain_name=domain)
+        case _:
+            raise ValueError(f"Unknown cookie source: {source}")
+    return jar
 
 
 def _read_twitter_cookies_from_browser(
@@ -101,7 +140,7 @@ def _read_twitter_cookies_from_browser(
 
     profile = chrome_profile if source == "chrome" else firefox_profile
 
-    cookies: list[dict] = []
+    cookies: list[BrowserCookie] = []
     for domain in TWITTER_DOMAINS:
         try:
             jar = _load_cookiejar(source, profile, domain)
@@ -127,7 +166,8 @@ def _read_twitter_cookies_from_browser(
         warnings.append("No Twitter cookies found in Chrome. Make sure you are logged into x.com in Chrome.")
     else:
         warnings.append(
-            "No Twitter cookies found in Firefox. Make sure you are logged into x.com in Firefox and the profile exists."
+            "No Twitter cookies found in Firefox. "
+            "Make sure you are logged into x.com in Firefox and the profile exists."
         )
 
     return {"cookies": out, "warnings": warnings}
@@ -186,7 +226,8 @@ def resolve_credentials(
 
     if not cookies.get("authToken"):
         warnings.append(
-            "Missing auth_token - provide via --auth-token, AUTH_TOKEN env var, or login to x.com in Safari/Chrome/Firefox"
+            "Missing auth_token - provide via --auth-token, AUTH_TOKEN env var, "
+            "or login to x.com in Safari/Chrome/Firefox"
         )
     if not cookies.get("ct0"):
         warnings.append(
