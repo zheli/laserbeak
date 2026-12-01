@@ -17,6 +17,7 @@ class LaserbeakConfig:
     cookieTimeoutMs: int | None = None
     timeoutMs: int | None = None
     quoteDepth: int | None = None
+    credentialsFile: str | None = None
 
 
 def _read_config_file(path: Path, warn: Callable[[str], None]) -> dict:
@@ -48,4 +49,5 @@ def load_config(warn: Callable[[str], None]) -> LaserbeakConfig:
         cookieTimeoutMs=merged.get("cookieTimeoutMs"),
         timeoutMs=merged.get("timeoutMs"),
         quoteDepth=merged.get("quoteDepth"),
+        credentialsFile=merged.get("credentialsFile"),
     )

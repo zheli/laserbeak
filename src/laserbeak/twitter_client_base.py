@@ -7,7 +7,8 @@ from typing import Any
 
 import httpx
 
-from .runtime_query_ids import runtime_query_ids
+from .relay_query_ids import VIEWER_OPERATION
+from .runtime_query_ids import QueryIdDiscoveryError, runtime_query_ids
 from .twitter_client_constants import QUERY_IDS, TARGET_QUERY_ID_OPERATIONS
 from .twitter_client_utils import normalize_quote_depth
 from .types import CurrentUserResult, TwitterClientOptions
@@ -37,9 +38,16 @@ class TwitterClientBase:
     def get_current_user(self) -> CurrentUserResult:
         raise NotImplementedError
 
-    def _get_query_id(self, operation_name: str) -> str:
+    def _get_query_id(self, operation_name: str, *, refresh: bool = False) -> str:
         cached = runtime_query_ids.get_query_id(operation_name)
-        return cached or QUERY_IDS[operation_name]
+        if cached and not refresh:
+            return cached
+        if operation_name != VIEWER_OPERATION:
+            return QUERY_IDS[operation_name]
+        snapshot = runtime_query_ids.refresh([operation_name], force=True)
+        if snapshot and operation_name in snapshot.snapshot.ids:
+            return snapshot.snapshot.ids[operation_name]
+        raise QueryIdDiscoveryError("Could not discover X's viewerQuery ID.")
 
     def _refresh_query_ids(self) -> None:
         if os.environ.get("NODE_ENV") == "test":

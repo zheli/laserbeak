@@ -4,8 +4,10 @@ import json
 from importlib import resources
 
 from . import data
+from .relay_query_ids import VIEWER_OPERATION
 
 TWITTER_API_BASE = "https://x.com/i/api/graphql"
+X_WEB_GRAPHQL_BASE = "https://api.x.com/graphql"
 TWITTER_GRAPHQL_POST_URL = "https://x.com/i/api/graphql"
 TWITTER_UPLOAD_URL = "https://upload.twitter.com/i/media/upload.json"
 TWITTER_MEDIA_METADATA_URL = "https://x.com/i/api/1.1/media/metadata/create.json"
@@ -36,5 +38,5 @@ FALLBACK_QUERY_IDS = {
 with resources.files(data).joinpath("query-ids.json").open("r", encoding="utf-8") as handle:
     _QUERY_IDS = json.load(handle)
 
-QUERY_IDS = {**FALLBACK_QUERY_IDS, **_QUERY_IDS}
-TARGET_QUERY_ID_OPERATIONS = list(FALLBACK_QUERY_IDS.keys())
+QUERY_IDS: dict[str, str] = {**FALLBACK_QUERY_IDS, **_QUERY_IDS}
+TARGET_QUERY_ID_OPERATIONS = [*FALLBACK_QUERY_IDS, VIEWER_OPERATION]
